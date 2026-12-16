@@ -138,12 +138,22 @@ class Mapper(object):
         self.q_main2vis = q_main2vis
         self.q_vis2main = q_vis2main
         self.pause = False
+        
+        # Video writer for online showcase video streaming
+        self.showcase_video_writer = None
+        
+        self.cameras = {}
+        self.is_kf = {}
 
     def run(self):
         """
         Trigger mapping process, get estimated pose and depth from tracking process,
         send continue signal to tracking process when the mapping of the current frame finishes.
         """
+        import time
+        overall_start = time.time()
+        wait_time = 0.0
+
         # Initialize list to keep track of Keyframes
         # In short, for any idx "i",
         # self.video.timestamp[video_idx[i]] = self.frame_idxs[i]
@@ -164,7 +174,9 @@ class Mapper(object):
                     else:
                         self.printer.print("You have resume the process", FontColor.MAPPER)
 
+            wait_start = time.time()
             frame_info = self.pipe.recv()
+            wait_time += (time.time() - wait_start)
             frame_idx, video_idx = frame_info["timestamp"], frame_info["video_idx"]
             is_init, is_finished = frame_info["just_initialized"], frame_info["end"]
 
@@ -263,7 +275,11 @@ class Mapper(object):
             if self.config['gui']:
                 self._send_to_gui(video_idx)
 
+            # (Online video streaming has been removed in favor of a single post-refine offline pass)
+
             self.pipe.send("continue")
+
+        self.active_time = (time.time() - overall_start) - wait_time
 
     """
     Utility functions
@@ -1232,6 +1248,10 @@ class Mapper(object):
         return gaussian_split
 
     def final_refine(self, iters=26000):
+        if not hasattr(self, 'cameras') or len(self.cameras) == 0:
+            self.printer.print("WARNING: Mapper has no cameras. Skipping final refine.", FontColor.MAPPER)
+            return
+
         self.printer.print("Starting final refinement", FontColor.MAPPER)
 
         # Do final update of depths and poses
@@ -1516,32 +1536,31 @@ class Mapper(object):
         # Determine Plot Aspect Ratio
         aspect_ratio = gt_image.shape[2] / gt_image.shape[1]
         fig_height = 8
-        fig_width = 11
-        fig_width = fig_width * aspect_ratio
+        fig_width = 18 * aspect_ratio
 
-        # Plot the Ground Truth and Rasterized RGB & Depth, along with Diff Depth & Silhouette
-        fig, axs = plt.subplots(2, 4, figsize=(fig_width, fig_height))
-        axs[0, 0].imshow(gt_image.cpu().permute(1, 2, 0))
-        axs[0, 0].set_title("Ground Truth RGB", fontsize=16)
-        axs[0, 1].imshow(gt_depth, cmap='jet', vmin=0, vmax=depth_max)
-        axs[0, 1].set_title(f"Metric Depth, vmax:{depth_max:.2f}", fontsize=16)
-        axs[1, 0].imshow(rendered_img.cpu().permute(1, 2, 0))
-        axs[1, 0].set_title("Rendered RGB, PSNR: {:.2f}".format(psnr_score.item()), fontsize=16)
-        axs[1, 1].imshow(rendered_depth[0, :, :].cpu(), cmap='jet', vmin=0, vmax=depth_max)
-        axs[1, 1].set_title("Rendered Depth, L1: {:.2f}".format(depth_l1), fontsize=16)
-        axs[0, 2].imshow(diff_rgb, cmap='jet', vmin=0, vmax=diff_rgb.max())
-        axs[0, 2].set_title(f"Diff RGB L1, vmax:{diff_rgb.max():.2f}", fontsize=16)
-        axs[1, 2].imshow(diff_depth_l1, cmap='jet', vmin=0, vmax=depth_max/5.0)
-        axs[1, 2].set_title(f"Diff Depth L1, vmax:{depth_max/5.0:.2f}", fontsize=16)
-        axs[0, 3].imshow(uncertainty_map, cmap='jet', vmin=0, vmax=5)
-        axs[0, 3].set_title("Uncertainty", fontsize=16)
-        axs[1, 3].imshow(ssim_loss, cmap='jet', vmin=0, vmax=5)
-        axs[1, 3].set_title("ssim_loss", fontsize=16)
+        # Plot the Ground Truth RGB, Rendered RGB, Uncertainty, Metric Depth, and Rendered Depth
+        fig, axs = plt.subplots(1, 5, figsize=(fig_width, fig_height))
         
-        for i in range(2):
-            for j in range(4):
-                axs[i, j].axis('off')
-                axs[i, j].grid(False)
+        axs[0].imshow(gt_image.cpu().permute(1, 2, 0))
+        axs[0].set_title("Ground Truth RGB", fontsize=16)
+        
+        axs[1].imshow(rendered_img.cpu().permute(1, 2, 0))
+        axs[1].set_title("Rendered RGB, PSNR: {:.2f}".format(psnr_score.item()), fontsize=16)
+        
+        axs[2].imshow(uncertainty_map, cmap='jet', vmin=0, vmax=5)
+        axs[2].set_title("Uncertainty", fontsize=16)
+        
+        gt_depth_np = gt_depth.cpu().squeeze().numpy() if torch.is_tensor(gt_depth) else np.squeeze(gt_depth)
+        axs[3].imshow(gt_depth_np, cmap='jet', vmin=0, vmax=depth_max)
+        axs[3].set_title("Metric Depth", fontsize=16)
+        
+        rendered_depth_np = rendered_depth.cpu().squeeze().numpy()
+        axs[4].imshow(rendered_depth_np, cmap='jet', vmin=0, vmax=depth_max)
+        axs[4].set_title("Rendered Depth", fontsize=16)
+        
+        for j in range(5):
+            axs[j].axis('off')
+            axs[j].grid(False)
 
         frame_idx = int(self.video.timestamp[keyframe_idx])
         fig.suptitle(f"Key Frame idx ({keyframe_idx}), Frame idx ({frame_idx}), Plot{suffix}", y=0.95, fontsize=20)
@@ -1570,6 +1589,10 @@ class Mapper(object):
                                         Default is "after_refine".
         """
         video_idxs = self.video_idxs
+        
+        if len(video_idxs) == 0:
+            self.printer.print("WARNING: No keyframes available to save figures.", FontColor.MAPPER)
+            return
 
         plot_dir = os.path.join(save_dir, "plots_" + iteration)
         mkdir_p(plot_dir)
@@ -1577,7 +1600,7 @@ class Mapper(object):
         for kf_idx in video_idxs:
             self.save_fig_everything(kf_idx, plot_dir)
         # Create gif
-        create_gif_from_directory(plot_dir, plot_dir + '/output.gif', online=True)
+        create_gif_from_directory(plot_dir, plot_dir + '/output.gif', duration=500, online=True)
 
     @torch.no_grad()
     def _vis_uncertainty_mask_all(self, n_rows=8, n_cols=8, is_final=False):
@@ -1651,3 +1674,305 @@ class Mapper(object):
             save_path = os.path.join(self.save_dir, "online_uncer", f"{cur_idx}.png")
         plt.savefig(save_path, bbox_inches="tight")
         plt.close()
+
+    def _stream_showcase_frame(self, video_idx: int, frame_idx: int):
+        """
+        Streams a single frame to the showcase video.
+        This completely eliminates the need to save .ply files to disk.
+        """
+        import cv2
+        import numpy as np
+        import torch
+        import imgviz
+        from thirdparty.gaussian_splatting.gaussian_renderer import render
+        from src.utils.camera_utils import Camera
+        from src.utils.datasets import load_img_feature
+        
+        output_path = os.path.join(self.save_dir, "showcase_video.mp4")
+
+        # 1. Retrieve GT color
+        _, color_data, _, _ = self.frame_reader[frame_idx]
+        gt_color = color_data.to(self.device).squeeze()
+        H_orig, W_orig = gt_color.shape[1], gt_color.shape[2]
+
+        # 2. Get pose
+        c2w = self.video.get_pose(video_idx, self.device)
+        w2c = torch.inverse(c2w)
+
+        # 3. Load features
+        load_feature_suffix = "full" if self.config["mapping"]["full_resolution"] else ""
+        try:
+            features = load_img_feature(
+                frame_idx, self.save_dir, suffix=load_feature_suffix
+            ).to(self.device)
+        except Exception:
+            features = None
+
+        camera_data = {
+            "idx": video_idx,
+            "gt_color": gt_color,
+            "est_depth": np.zeros((H_orig, W_orig)),
+            "est_pose": w2c,
+            "features": features,
+        }
+        camera = Camera.init_from_dataset(
+            self.frame_reader,
+            camera_data,
+            self.projection_matrix,
+            full_resol=self.config["mapping"]["full_resolution"],
+        )
+        camera.update_RT(camera.R_gt, camera.T_gt)
+
+        # --- SPECTATOR VIEW (TRAILING BEHIND, EXACT SAME LEVEL) ---
+        spectator_c2w = c2w.clone()
+        
+        T_offset = torch.eye(4, device=self.device)
+        # Very close behind the camera (-0.1m back), exact same height (0.0)
+        T_offset[0:3, 3] = torch.tensor([0.0, 0.0, -0.1], device=self.device)
+        
+        spectator_c2w = spectator_c2w @ T_offset
+        spectator_w2c = torch.inverse(spectator_c2w)
+        
+        spectator_camera_data = camera_data.copy()
+        spectator_camera_data["est_pose"] = spectator_w2c
+        spectator_camera = Camera.init_from_dataset(
+            self.frame_reader, spectator_camera_data, self.projection_matrix, 
+            full_resol=self.config["mapping"]["full_resolution"]
+        )
+        spectator_camera.update_RT(spectator_camera.R_gt, spectator_camera.T_gt)
+        
+        with torch.no_grad():
+            spectator_render = render(spectator_camera, self.gaussians, self.pipeline_params, self.background)["render"]
+            
+        spec_img = spectator_render.detach().cpu().permute(1, 2, 0).numpy()
+        spec_img = (np.clip(spec_img, 0, 1) * 255).astype(np.uint8)
+        
+        target_h = 1080
+        scale_factor = target_h / H_orig
+        target_w = int(W_orig * scale_factor)
+        spec_img_resized = cv2.resize(spec_img, (target_w, target_h))
+        
+        # Project trajectory onto spectator view
+        traj_pts = []
+        for past_vid in self.video_idxs:
+            if past_vid <= video_idx:
+                past_c2w = self.video.get_pose(past_vid, self.device)
+                traj_pts.append(past_c2w[:3, 3].cpu().numpy())
+            
+        if len(traj_pts) > 1:
+            traj_pts = np.vstack(traj_pts)
+            pts_hmg = np.hstack([traj_pts, np.ones((traj_pts.shape[0], 1))])
+            pts_cam = (spectator_w2c.cpu().numpy() @ pts_hmg.T).T[:, :3]
+            
+            valid = pts_cam[:, 2] > 0.01
+            u = (pts_cam[:, 0] * spectator_camera.fx / np.clip(pts_cam[:, 2], 1e-5, None)) + spectator_camera.cx
+            v = (pts_cam[:, 1] * spectator_camera.fy / np.clip(pts_cam[:, 2], 1e-5, None)) + spectator_camera.cy
+            
+            u = u * (target_w / W_orig)
+            v = v * (target_h / H_orig)
+            points_2d = np.stack([u, v], axis=-1).astype(np.int32)
+            
+            for i in range(1, len(points_2d)):
+                if valid[i] and valid[i-1]:
+                    cv2.line(spec_img_resized, tuple(points_2d[i-1]), tuple(points_2d[i]), (0, 255, 0), 2, cv2.LINE_AA)
+            
+        # Draw current camera frustum
+        s = 0.08
+        frustum_local = np.array([
+            [0.0, 0.0, 0.0],
+            [s, s, s*2],
+            [-s, s, s*2],
+            [-s, -s, s*2],
+            [s, -s, s*2]
+        ])
+        
+        frustum_hmg = np.hstack([frustum_local, np.ones((5, 1))])
+        frustum_world = (c2w.cpu().numpy() @ frustum_hmg.T).T[:, :3]
+        frustum_world_hmg = np.hstack([frustum_world, np.ones((5, 1))])
+        frustum_cam = (spectator_w2c.cpu().numpy() @ frustum_world_hmg.T).T[:, :3]
+        
+        valid_frustum = frustum_cam[:, 2] > 0.01
+        u_f = (frustum_cam[:, 0] * spectator_camera.fx / np.clip(frustum_cam[:, 2], 1e-5, None)) + spectator_camera.cx
+        v_f = (frustum_cam[:, 1] * spectator_camera.fy / np.clip(frustum_cam[:, 2], 1e-5, None)) + spectator_camera.cy
+        
+        u_f = u_f * (target_w / W_orig)
+        v_f = v_f * (target_h / H_orig)
+        pts_f = np.stack([u_f, v_f], axis=-1).astype(np.int32)
+        
+        if np.all(valid_frustum):
+            color = (0, 165, 255)
+            thickness = 2
+            for i in range(1, 5):
+                cv2.line(spec_img_resized, tuple(pts_f[0]), tuple(pts_f[i]), color, thickness, cv2.LINE_AA)
+            cv2.line(spec_img_resized, tuple(pts_f[1]), tuple(pts_f[2]), color, thickness, cv2.LINE_AA)
+            cv2.line(spec_img_resized, tuple(pts_f[2]), tuple(pts_f[3]), color, thickness, cv2.LINE_AA)
+            cv2.line(spec_img_resized, tuple(pts_f[3]), tuple(pts_f[4]), color, thickness, cv2.LINE_AA)
+            cv2.line(spec_img_resized, tuple(pts_f[4]), tuple(pts_f[1]), color, thickness, cv2.LINE_AA)
+        elif len(traj_pts) > 0 and valid[-1]:
+            cv2.circle(spec_img_resized, tuple(points_2d[-1]), 6, (0, 0, 255), -1, cv2.LINE_AA)
+
+        # --- EGOCENTRIC GRID (RIGHT SIDE) ---
+        with torch.no_grad():
+            render_pkg = render(camera, self.gaussians, self.pipeline_params, self.background)
+        rendered_image = render_pkg["render"]
+
+        gt_img = gt_color.cpu().permute(1, 2, 0).numpy()
+        gt_img = (np.clip(gt_img, 0, 1) * 255).astype(np.uint8)
+
+        rend_img = rendered_image.detach().cpu().permute(1, 2, 0).numpy()
+        rend_img = (np.clip(rend_img, 0, 1) * 255).astype(np.uint8)
+
+        if features is not None and self.uncertainty_aware:
+            try:
+                uncer_map = self.get_viewpoint_uncertainty_no_grad(camera)
+                uncer_m = uncer_map.cpu().squeeze().numpy()
+                uncer_m_colored = imgviz.depth2rgb(uncer_m, min_value=0.0, max_value=5.0, colormap="jet")
+            except Exception:
+                uncer_m_colored = np.zeros_like(gt_img)
+        else:
+            uncer_m_colored = np.zeros_like(gt_img)
+
+        grid_w_total = 720
+        pad_left = 40
+        half_w = grid_w_total // 2
+        half_h = int(half_w * (H_orig / W_orig))
+        
+        gt_img = cv2.resize(gt_img, (half_w, half_h))
+        rend_img = cv2.resize(rend_img, (half_w, half_h))
+        uncer_m_colored = cv2.resize(uncer_m_colored, (half_w, half_h))
+        
+        # Empty space instead of tracking uncertainty
+        empty_canvas = np.zeros_like(gt_img)
+
+        top_row = np.hstack((gt_img, rend_img))
+        bot_row = np.hstack((empty_canvas, uncer_m_colored))
+        right_grid_tight = np.vstack((top_row, bot_row))
+        
+        right_canvas = np.zeros((target_h, grid_w_total + pad_left, 3), dtype=np.uint8)
+        y_offset = (target_h - right_grid_tight.shape[0]) // 2
+        right_canvas[y_offset:y_offset+right_grid_tight.shape[0], pad_left:pad_left+grid_w_total] = right_grid_tight
+
+        composite = np.hstack((spec_img_resized, right_canvas))
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale_main = 0.8
+        font_scale_small = 0.5
+        thick_main = 2
+        thick_small = 1
+        
+        cv2.putText(composite, '3D Map Construction (Final Refined Map)', (20, 40), font, font_scale_main, (255, 255, 255), thick_main, cv2.LINE_AA)
+        cv2.putText(composite, 'Ground Truth', (target_w + pad_left + 10, y_offset + 20), font, font_scale_small, (255, 255, 255), thick_small, cv2.LINE_AA)
+        cv2.putText(composite, 'Rendered Image', (target_w + pad_left + half_w + 10, y_offset + 20), font, font_scale_small, (255, 255, 255), thick_small, cv2.LINE_AA)
+        cv2.putText(composite, 'Mapping Uncertainty', (target_w + pad_left + half_w + 10, y_offset + half_h + 20), font, font_scale_small, (255, 255, 255), thick_small, cv2.LINE_AA)
+        
+        info_text = f'KF {video_idx} | Frame {frame_idx} | Gaussians: {self.gaussians.get_xyz.shape[0]}'
+        cv2.putText(composite, info_text, (20, target_h - 20), font, font_scale_main, (200, 255, 200), thick_main, cv2.LINE_AA)
+
+        composite_bgr = cv2.cvtColor(composite, cv2.COLOR_RGB2BGR)
+
+        if self.showcase_video_writer is None:
+            h, w = composite_bgr.shape[:2]
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            self.showcase_video_writer = cv2.VideoWriter(output_path, fourcc, 5, (w, h))
+
+        self.showcase_video_writer.write(composite_bgr)
+        
+    def generate_refined_showcase_video(self):
+        """
+        Streams a single pass of the showcase video after final refinement.
+        Uses the fully refined map and uncertainties.
+        """
+        self.printer.print("Generating showcase video (Final Refined)...", FontColor.MAPPER)
+        from tqdm import tqdm
+        for video_idx, frame_idx in tqdm(zip(self.video_idxs, self.frame_idxs), total=len(self.video_idxs)):
+            self._stream_showcase_frame(video_idx, frame_idx)
+
+    def close_showcase_video(self):
+        if self.showcase_video_writer is not None:
+            self.showcase_video_writer.release()
+            self.showcase_video_writer = None
+            self.printer.print(f"Showcase video fully saved!", FontColor.MAPPER)
+
+    
+    @torch.no_grad()
+    def eval_mapping_metrics(self):
+        import json
+        import csv
+        from thirdparty.gaussian_splatting.utils.image_utils import psnr
+        from thirdparty.gaussian_splatting.utils.loss_utils import ssim_masked
+        
+        self.printer.print("Evaluating Mapping Metrics...", FontColor.INFO)
+        
+        import lpips as lpips_lib
+        cal_lpips = lpips_lib.LPIPS(net="alex", spatial=True).to(self.device)
+        psnr_array, ssim_array, lpips_array = [], [], []
+        
+        dataset_root = self.config["data"]["input_folder"]
+        mask_folder = os.path.join(dataset_root, "mask_final")
+        
+        for kf_idx in self.video_idxs:
+            viewpoint = self.cameras[kf_idx]
+            render_pkg = render(
+                viewpoint, self.gaussians, self.pipeline_params, self.background
+            )
+            rendered_img = torch.clamp(render_pkg["render"].detach(), 0.0, 1.0)
+            gt_image = viewpoint.original_image
+            
+            # Load dynamic mask (1 for dynamic object, 0 for background)
+            # We want to evaluate metrics on the background (unmasked) pixels
+            color_path = self.frame_reader.color_paths[viewpoint.uid]
+            filename = os.path.basename(color_path)
+            mask_filename = os.path.splitext(filename)[0] + ".png"
+            mask_path = os.path.join(mask_folder, mask_filename)
+            
+            mask = None
+            if os.path.exists(mask_path):
+                # Load mask, assume 255/1 is dynamic object
+                loaded_mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+                if loaded_mask is not None:
+                    # Invert mask: True for background (pixels to keep), False for dynamic object
+                    mask = (loaded_mask == 0)
+                    mask = torch.from_numpy(mask).to(self.device)
+                    # Resize mask if config expects lower resolution
+                    if not self.config["mapping"]["full_resolution"]:
+                        mask = mask.unsqueeze(0).unsqueeze(0).float()
+                        mask = F.interpolate(mask, size=(gt_image.shape[1], gt_image.shape[2]), mode="nearest").squeeze() > 0.5
+            
+            if mask is None:
+                # If no mask, assume all pixels are valid (static background)
+                mask = torch.ones((gt_image.shape[1], gt_image.shape[2]), dtype=torch.bool, device=self.device)
+                
+            if mask.sum() == 0:
+                # The whole image is masked out, skip metric calculation
+                continue
+            
+            # PSNR: purely pixel-wise, use only background pixels
+            psnr_score = psnr(rendered_img[:, mask].unsqueeze(0), gt_image[:, mask].unsqueeze(0)).item()
+            
+            # SSIM: sliding-window metric, must compute on full image then average over background
+            ssim_score = ssim_masked(rendered_img.unsqueeze(0), gt_image.unsqueeze(0), mask)
+            
+            # LPIPS: use spatial=True to get per-pixel map [1, 1, H, W], then mask at averaging
+            # Input must be in [-1, 1] for lpips library
+            lpips_map = cal_lpips(rendered_img.unsqueeze(0) * 2 - 1, gt_image.unsqueeze(0) * 2 - 1)  # [1, 1, H, W]
+            # Safety: LPIPS spatial map may differ slightly in resolution from the input
+            if lpips_map.shape[2:] != (mask.shape[0], mask.shape[1]):
+                lpips_map = F.interpolate(lpips_map, size=(mask.shape[0], mask.shape[1]), mode='bilinear', align_corners=False)
+            lpips_score = lpips_map.squeeze()[mask].mean().item()
+            
+            psnr_array.append(psnr_score)
+            ssim_array.append(ssim_score)
+            lpips_array.append(lpips_score)
+            
+        mean_psnr = float(np.mean(psnr_array)) if psnr_array else 0.0
+        mean_ssim = float(np.mean(ssim_array)) if ssim_array else 0.0
+        mean_lpips = float(np.mean(lpips_array)) if lpips_array else 0.0
+        
+        self.printer.print(f'Mapping - Mean PSNR: {mean_psnr:.4f}, SSIM: {mean_ssim:.4f}, LPIPS: {mean_lpips:.4f}', FontColor.INFO)
+        
+        # Save to csv
+        metrics_csv = os.path.join(self.save_dir, "mapping_metrics.csv")
+        with open(metrics_csv, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["PSNR", "SSIM", "LPIPS"])
+            writer.writerow([mean_psnr, mean_ssim, mean_lpips])

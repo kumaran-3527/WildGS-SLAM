@@ -106,7 +106,19 @@ class SLAM:
             pass
         self.printer.print("Tracking Starts!", FontColor.TRACKER)
         self.printer.pbar_ready()
+        
+        start_time = time.time()
         self.tracker.run(self.stream)
+        end_time = time.time()
+        
+        elapsed_time = getattr(self.tracker, 'active_time', end_time - start_time)
+        fps = len(self.stream) / elapsed_time if elapsed_time > 0 else 0
+        peak_vram = torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
+        
+        with open(f"{self.save_dir}/fps_stats.txt", "a") as f:
+            f.write(f"Tracking FPS: {fps:.2f}\n")
+            f.write(f"Tracking Peak VRAM: {peak_vram:.2f} MB\n")
+            
         self.printer.print("Tracking Done!", FontColor.TRACKER)
 
     def mapping(self, pipe, q_main2vis, q_vis2main):
@@ -122,7 +134,28 @@ class SLAM:
         while self.all_trigered < self.num_running_thread:
             pass
         self.printer.print("Mapping Starts!", FontColor.MAPPER)
+        
+        start_time = time.time()
         self.mapper.run()
+        end_time = time.time()
+
+        elapsed_time = getattr(self.mapper, 'active_time', end_time - start_time)
+        fps = len(self.stream) / elapsed_time if elapsed_time > 0 else 0
+        peak_vram = torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
+        
+        with open(f"{self.save_dir}/fps_stats.txt", "a") as f:
+            f.write(f"Mapping FPS: {fps:.2f}\n")
+            f.write(f"Mapping Peak VRAM: {peak_vram:.2f} MB\n")
+            
+        pipeline_time = end_time - start_time
+        pipeline_fps = len(self.stream) / pipeline_time if pipeline_time > 0 else 0
+        peak_vram_mb = torch.cuda.max_memory_allocated() / (1024 ** 2)
+        
+        self.printer.print(f"Whole Pipeline Done! (Total Time: {pipeline_time:.2f}s, Overall FPS: {pipeline_fps:.2f}, Peak VRAM: {peak_vram_mb:.2f} MB)", FontColor.MAPPER)
+        with open(f"{self.save_dir}/fps_stats.txt", "a") as f:
+            f.write(f"Overall FPS: {pipeline_fps:.2f}\n")
+            f.write(f"Peak VRAM Usage: {peak_vram_mb:.2f} MB\n")
+
         self.printer.print("Mapping Done!", FontColor.MAPPER)
 
         self.terminate()
@@ -191,6 +224,9 @@ class SLAM:
             self.mapper.final_refine(
                 iters=self.cfg["mapping"]["final_refine_iters"]
             )  # this performs a set of optimizations with RGBD loss to correct
+            
+        self.mapper.generate_refined_showcase_video()
+        self.mapper.close_showcase_video()
 
         # Evaluate the metrics
         self.mapper.save_all_kf_figs(
@@ -198,6 +234,7 @@ class SLAM:
             iteration="after_refine",
         )
 
+        
         ## Not used, see head comments of the function
         # self._eval_depth_all(ate_statistics, global_scale, r_a, t_a)
 

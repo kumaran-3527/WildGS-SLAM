@@ -461,6 +461,12 @@ class RGB_NoPose(BaseDataset):
         super(RGB_NoPose, self).__init__(cfg, device)
         self.color_paths = sorted(
             glob.glob(f'{self.input_folder}/rgb/frame*.png'))
+        if len(self.color_paths) == 0:
+            self.color_paths = sorted(glob.glob(f'{self.input_folder}/rgb/frame*.jpg'))
+        if len(self.color_paths) == 0:
+            self.color_paths = sorted(glob.glob(f'{self.input_folder}/frame*.png'))
+        if len(self.color_paths) == 0:
+            self.color_paths = sorted(glob.glob(f'{self.input_folder}/frame*.jpg'))
         self.depth_paths = None
         self.poses = None
 
@@ -479,5 +485,6 @@ dataset_dict = {
     "bonn_dynamic": TUM_RGBD,
     "wild_slam_mocap": TUM_RGBD,
     "7scenes": SevenScenes,
-    "wild_slam_iphone": RGB_NoPose
+    "wild_slam_iphone": RGB_NoPose,
+    "youtube": RGB_NoPose
 }

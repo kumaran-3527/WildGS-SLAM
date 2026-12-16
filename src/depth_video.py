@@ -372,6 +372,56 @@ class DepthVideo:
             
             self.disps.clamp_(min=1e-5)
 
+        target_keyframes = [i for i in range(25,40,1)] # Edit this list to specify which keyframes to visualize
+        for src in target_keyframes:
+            if src >= self.counter.value:
+                continue
+            if not hasattr(self, 'uncer_history'):
+                self.uncer_history = {}
+            if not hasattr(self, 'ba_calls_per_frame'):
+                self.ba_calls_per_frame = {}
+            
+            if src not in self.ba_calls_per_frame:
+                self.ba_calls_per_frame[src] = 0
+                self.uncer_history[src] = []
+                
+            if self.ba_calls_per_frame[src] < 15:
+                if self.uncertainty_aware:
+                    w_uncer = self.uncertainties_inv[src]
+                    tracking_uncer_map = (1.0 - w_uncer).clone().cpu().numpy()
+                else:
+                    tracking_uncer_map = torch.zeros(self.ht//self.down_scale, self.wd//self.down_scale).numpy()
+                self.uncer_history[src].append(tracking_uncer_map)
+                self.ba_calls_per_frame[src] += 1
+                
+                if self.ba_calls_per_frame[src] == 15:
+                    import matplotlib
+                    matplotlib.use('Agg')
+                    import matplotlib.pyplot as plt
+                    import os
+                    
+                    save_dir = os.path.join(self.output, "tracker_convergence_vis")
+                    os.makedirs(save_dir, exist_ok=True)
+                    
+                    # 1 RGB image + 8 iterations (0,2,4,6,8,10,12,14)
+                    fig, axs = plt.subplots(1, 9, figsize=(32, 2))
+                    
+                    # Plot RGB Image
+                    rgb_img = self.images[src].permute(1, 2, 0).cpu().numpy()
+                    rgb_img = (rgb_img - rgb_img.min()) / (rgb_img.max() - rgb_img.min() + 1e-6)
+                    axs[0].imshow(rgb_img)
+                    axs[0].axis("off")
+                    axs[0].set_title("RGB")
+                    
+                    # Plot Iterations
+                    for idx, i in enumerate(range(0,15,2)):
+                        axs[idx+1].imshow(self.uncer_history[src][i], cmap="jet", vmin=0, vmax=1.0)
+                        axs[idx+1].axis("off")
+                        axs[idx+1].set_title(f"Iter {i}")
+                    plt.tight_layout()
+                    plt.savefig(os.path.join(save_dir, f"frame_{src}_convergence_timeline.png"), bbox_inches="tight")
+                    plt.close()
+
 
     def get_depth_scale_and_shift(self,index, mono_depth:torch.Tensor, est_depth:torch.Tensor, weights:torch.Tensor):
         '''

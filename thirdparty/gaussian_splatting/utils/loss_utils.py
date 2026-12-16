@@ -95,7 +95,29 @@ def _ssim(img1, img2, window, window_size, channel, size_average=True):
         (mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2)
     )
 
-    if size_average:
+    if size_average is True:
         return ssim_map.mean()
-    else:
+    elif size_average is False:
         return ssim_map.mean(1).mean(1).mean(1)
+    else:
+        return ssim_map
+
+def ssim_masked(img1, img2, mask, window_size=11):
+    """Compute SSIM and average only over unmasked (background) pixels.
+    
+    Args:
+        img1, img2: [1, 3, H, W] tensors in [0, 1].
+        mask: [H, W] boolean tensor. True = valid background pixel.
+    Returns:
+        Scalar SSIM score over background pixels.
+    """
+    channel = img1.size(-3)
+    window = create_window(window_size, channel)
+    if img1.is_cuda:
+        window = window.cuda(img1.get_device())
+    window = window.type_as(img1)
+
+    ssim_map = _ssim(img1, img2, window, window_size, channel, size_average=None)  # [1, 3, H, W]
+    # Average across channels and drop batch dim
+    ssim_per_pix = ssim_map.mean(1).squeeze(0)  # [H, W]
+    return ssim_per_pix[mask].mean().item()
