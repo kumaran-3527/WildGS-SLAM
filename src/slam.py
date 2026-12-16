@@ -49,6 +49,11 @@ class SLAM:
         self.all_trigered = torch.zeros((1)).int()
         self.all_trigered.share_memory_()
 
+        # Shared cross-process runtime & VRAM counters for race-free fps_stats.txt reporting
+        self.stat_track_active_s = mp.Value("d", 0.0)
+        self.stat_track_alloc_mb = mp.Value("d", 0.0)
+        self.stat_track_res_mb = mp.Value("d", 0.0)
+
         if self.cfg["mapping"]["uncertainty_params"]["activate"]:
             n_features = self.cfg["mapping"]["uncertainty_params"]["feature_dim"]
             self.uncer_network = generate_uncertainty_mlp(n_features)
@@ -110,15 +115,18 @@ class SLAM:
         start_time = time.time()
         self.tracker.run(self.stream)
         end_time = time.time()
-        
-        elapsed_time = getattr(self.tracker, 'active_time', end_time - start_time)
-        fps = len(self.stream) / elapsed_time if elapsed_time > 0 else 0
-        peak_vram = torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
-        
-        with open(f"{self.save_dir}/fps_stats.txt", "a") as f:
-            f.write(f"Tracking FPS: {fps:.2f}\n")
-            f.write(f"Tracking Peak VRAM: {peak_vram:.2f} MB\n")
-            
+
+        if self.stat_track_active_s.value <= 0.0:
+            self.stat_track_active_s.value = float(
+                getattr(self.tracker, "active_time", end_time - start_time)
+            )
+            self.stat_track_alloc_mb.value = float(
+                torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
+            )
+            self.stat_track_res_mb.value = float(
+                torch.cuda.max_memory_reserved(self.device) / (1024 ** 2)
+            )
+
         self.printer.print("Tracking Done!", FontColor.TRACKER)
 
     def mapping(self, pipe, q_main2vis, q_vis2main):
@@ -139,22 +147,53 @@ class SLAM:
         self.mapper.run()
         end_time = time.time()
 
-        elapsed_time = getattr(self.mapper, 'active_time', end_time - start_time)
-        fps = len(self.stream) / elapsed_time if elapsed_time > 0 else 0
-        peak_vram = torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
-        
-        with open(f"{self.save_dir}/fps_stats.txt", "a") as f:
-            f.write(f"Mapping FPS: {fps:.2f}\n")
-            f.write(f"Mapping Peak VRAM: {peak_vram:.2f} MB\n")
-            
+        n_frames = len(self.stream)
+        n_kfs = max(1, len(self.mapper.video_idxs))
+
+        track_time = self.stat_track_active_s.value
+        track_fps = n_frames / track_time if track_time > 0 else 0.0
+        track_ms_frame = (track_time * 1000.0) / max(1, n_frames)
+        track_ms_kf = (track_time * 1000.0) / n_kfs if track_time > 0 else 0.0
+        track_alloc_mb = self.stat_track_alloc_mb.value
+        track_res_mb = self.stat_track_res_mb.value
+
+        map_time = getattr(self.mapper, "active_time", end_time - start_time)
+        map_fps = n_frames / map_time if map_time > 0 else 0.0
+        map_ms_frame = (map_time * 1000.0) / max(1, n_frames)
+        map_ms_kf = (map_time * 1000.0) / n_kfs if map_time > 0 else 0.0
+        map_alloc_mb = torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
+        map_res_mb = torch.cuda.max_memory_reserved(self.device) / (1024 ** 2)
+
+        # Whole online pipeline FPS BEFORE offline Final Global BA / final_refine / eval
         pipeline_time = end_time - start_time
-        pipeline_fps = len(self.stream) / pipeline_time if pipeline_time > 0 else 0
-        peak_vram_mb = torch.cuda.max_memory_allocated() / (1024 ** 2)
-        
-        self.printer.print(f"Whole Pipeline Done! (Total Time: {pipeline_time:.2f}s, Overall FPS: {pipeline_fps:.2f}, Peak VRAM: {peak_vram_mb:.2f} MB)", FontColor.MAPPER)
-        with open(f"{self.save_dir}/fps_stats.txt", "a") as f:
+        pipeline_fps = n_frames / pipeline_time if pipeline_time > 0 else 0.0
+        pipeline_ms_frame = (pipeline_time * 1000.0) / max(1, n_frames)
+
+        tot_alloc_mb = track_alloc_mb + map_alloc_mb
+        tot_res_mb = track_res_mb + map_res_mb
+
+        self.printer.print(
+            f"Whole Pipeline Done! (Frames: {n_frames}, KFs: {n_kfs}, Time: {pipeline_time:.2f}s, "
+            f"Overall FPS: {pipeline_fps:.2f}, Track: {track_ms_frame:.1f} ms/f, Map: {map_ms_frame:.1f} ms/f, "
+            f"Combined Alloc VRAM: {tot_alloc_mb / 1024.0:.2f} GiB)",
+            FontColor.MAPPER,
+        )
+
+        # Overwrite ("w") so stale stats from previous runs are never appended
+        with open(f"{self.save_dir}/fps_stats.txt", "w") as f:
+            f.write("=== Online SLAM Runtime & Memory Summary ===\n")
+            f.write(f"Scene: {self.cfg.get('scene', 'unknown')}\n")
+            f.write(f"Frames: {n_frames} | Keyframes: {n_kfs} | GUI: {self.cfg.get('gui', False)}\n")
+            f.write("--------------------------------------------\n")
             f.write(f"Overall FPS: {pipeline_fps:.2f}\n")
-            f.write(f"Peak VRAM Usage: {peak_vram_mb:.2f} MB\n")
+            f.write(f"Overall Latency: {pipeline_ms_frame:.2f} ms/frame (Online Wall Time: {pipeline_time:.2f} s)\n")
+            f.write(f"Tracking FPS: {track_fps:.2f} ({track_ms_frame:.2f} ms/frame, {track_ms_kf:.1f} ms/KF, Active Time: {track_time:.2f} s)\n")
+            f.write(f"Mapping FPS: {map_fps:.2f} ({map_ms_frame:.2f} ms/frame, {map_ms_kf:.1f} ms/KF, Active Time: {map_time:.2f} s)\n")
+            f.write("--------------------------------------------\n")
+            f.write(f"Tracking Peak VRAM: {track_alloc_mb:.2f} MB ({track_alloc_mb / 1024.0:.2f} GiB) | Reserved: {track_res_mb:.2f} MB ({track_res_mb / 1024.0:.2f} GiB)\n")
+            f.write(f"Mapping Peak VRAM: {map_alloc_mb:.2f} MB ({map_alloc_mb / 1024.0:.2f} GiB) | Reserved: {map_res_mb:.2f} MB ({map_res_mb / 1024.0:.2f} GiB)\n")
+            f.write(f"Combined Peak Allocated VRAM: {tot_alloc_mb:.2f} MB ({tot_alloc_mb / 1024.0:.2f} GiB)\n")
+            f.write(f"Combined Peak Reserved VRAM:  {tot_res_mb:.2f} MB ({tot_res_mb / 1024.0:.2f} GiB)\n")
 
         self.printer.print("Mapping Done!", FontColor.MAPPER)
 
@@ -203,8 +242,11 @@ class SLAM:
                 iteration="before_refine",
             )
 
+        final_ba_time = 0.0
         if self.cfg["tracking"]["backend"]["final_ba"]:
+            ba_start = time.time()
             self.backend()
+            final_ba_time = time.time() - ba_start
 
         self.video.save_video(f"{self.save_dir}/video.npz")
         if not isinstance(self.stream, RGB_NoPose):
@@ -220,27 +262,47 @@ class SLAM:
             except Exception as e:
                 self.printer.print(e, FontColor.ERROR)
 
+        masked_render_eval = self.cfg["mapping"].get("masked_render_eval", False)
+        if not masked_render_eval and self.cfg["mapping"].get("eval_mapping_metrics", True):
+            self.mapper.eval_mapping_metrics(suffix="before_refine")
+
+        final_refine_time = 0.0
         if self.cfg["tracking"]["backend"]["final_ba"]:
+            refine_start = time.time()
             self.mapper.final_refine(
                 iters=self.cfg["mapping"]["final_refine_iters"]
             )  # this performs a set of optimizations with RGBD loss to correct
-            
-        self.mapper.generate_refined_showcase_video()
-        self.mapper.close_showcase_video()
+            final_refine_time = time.time() - refine_start
+
+        offline_map_alloc_mb = torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
+        offline_map_res_mb = torch.cuda.max_memory_reserved(self.device) / (1024 ** 2)
+        with open(f"{self.save_dir}/fps_stats.txt", "a") as f:
+            f.write("=== Offline Post-Processing ===\n")
+            f.write(f"Final Global BA Time: {final_ba_time:.2f} s\n")
+            f.write(f"Final Refinement Time ({self.cfg['mapping']['final_refine_iters']} iters): {final_refine_time:.2f} s\n")
+            f.write(f"Final Gaussians Count: {self.mapper.gaussians.get_xyz.shape[0]}\n")
+            f.write(f"Post-Refine Mapper Peak VRAM: {offline_map_alloc_mb:.2f} MB ({offline_map_alloc_mb / 1024.0:.2f} GiB) | Reserved: {offline_map_res_mb:.2f} MB ({offline_map_res_mb / 1024.0:.2f} GiB)\n")
 
         # Evaluate the metrics
-        self.mapper.save_all_kf_figs(
-            self.save_dir,
-            iteration="after_refine",
-        )
+        if masked_render_eval:
+            self.mapper.eval_mapping_metrics(
+                suffix="after_refine",
+                plot_dir=f"{self.save_dir}/plots_after_refine",
+            )
+        else:
+            self.mapper.save_all_kf_figs(
+                self.save_dir,
+                iteration="after_refine",
+            )
+            if self.cfg["mapping"].get("eval_mapping_metrics", True):
+                self.mapper.eval_mapping_metrics(suffix="after_refine")
 
-        
         ## Not used, see head comments of the function
         # self._eval_depth_all(ate_statistics, global_scale, r_a, t_a)
 
         # Regenerate feature extractor for non-keyframes
         self.traj_filler.setup_feature_extractor()
-        full_traj_eval(
+        traj_eval_out = full_traj_eval(
             self.traj_filler,
             self.mapper,
             f"{self.save_dir}/traj",
@@ -248,8 +310,21 @@ class SLAM:
             self.stream,
             self.logger,
             self.printer,
-            self.cfg['fast_mode'],
+            fast_mode=self.cfg["fast_mode"],
         )
+        traj_est_not_align = traj_eval_out[0] if traj_eval_out is not None else None
+        dino_feats = (
+            traj_eval_out[3]
+            if (traj_eval_out is not None and len(traj_eval_out) > 3)
+            else None
+        )
+
+        self.mapper.generate_refined_showcase_video(
+            traj_est=traj_est_not_align,
+            dino_feats=dino_feats,
+            feat_extractor=getattr(self.traj_filler, "feat_extractor", None),
+        )
+        self.mapper.close_showcase_video()
 
         self.mapper.gaussians.save_ply(f"{self.save_dir}/final_gs.ply")
 
