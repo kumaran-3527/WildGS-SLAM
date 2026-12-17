@@ -2045,9 +2045,11 @@ class Mapper(object):
         psnr_array, ssim_array, lpips_array = [], [], []
         masks_found = 0
 
-        dataset_root = getattr(
-            self.frame_reader, "input_folder", self.config["data"]["input_folder"]
-        )
+        dataset_root = getattr(self.frame_reader, "input_folder", None) or self.config["data"]["input_folder"]
+        if "ROOT_FOLDER_PLACEHOLDER" in dataset_root:
+            dataset_root = dataset_root.replace(
+                "ROOT_FOLDER_PLACEHOLDER", self.config["data"].get("root_folder", "")
+            )
         mask_folder = os.path.join(dataset_root, "mask_final")
         full_resol = bool(self.config["mapping"].get("full_resolution", False))
 
