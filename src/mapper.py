@@ -2031,21 +2031,35 @@ class Mapper(object):
     @torch.no_grad()
     def eval_mapping_metrics(self, suffix="", plot_dir=None):
         import csv
-        from thirdparty.gaussian_splatting.utils.image_utils import psnr
         from thirdparty.gaussian_splatting.utils.loss_utils import ssim_masked
 
         step_name = f" ({suffix})" if suffix else ""
         self.printer.print(f"Evaluating Mapping Metrics{step_name}...", FontColor.INFO)
 
         if plot_dir is not None:
+            from thirdparty.gaussian_splatting.utils.system_utils import mkdir_p
             mkdir_p(plot_dir)
 
         import lpips as lpips_lib
         cal_lpips = lpips_lib.LPIPS(net="alex", spatial=True).to(self.device)
         psnr_array, ssim_array, lpips_array = [], [], []
+        masks_found = 0
 
-        dataset_root = self.config["data"]["input_folder"]
+        dataset_root = getattr(
+            self.frame_reader, "input_folder", self.config["data"]["input_folder"]
+        )
         mask_folder = os.path.join(dataset_root, "mask_final")
+        full_resol = bool(self.config["mapping"].get("full_resolution", False))
+
+        undist_maps = None
+        distortion = getattr(self.frame_reader, "distortion", None)
+        if distortion is not None:
+            K_orig = np.eye(3, dtype=np.float64)
+            K_orig[0, 0] = self.frame_reader.fx_orig
+            K_orig[0, 2] = self.frame_reader.cx_orig
+            K_orig[1, 1] = self.frame_reader.fy_orig
+            K_orig[1, 2] = self.frame_reader.cy_orig
+            undist_maps = {}
 
         for kf_idx in self.video_idxs:
             viewpoint = self.cameras[kf_idx]
@@ -2053,48 +2067,82 @@ class Mapper(object):
                 viewpoint, self.gaussians, self.pipeline_params, self.background
             )
             rendered_img = torch.clamp(render_pkg["render"].detach(), 0.0, 1.0)
-            gt_image = viewpoint.original_image
+            gt_image = viewpoint.original_image.to(self.device)
+            H_gt, W_gt = int(gt_image.shape[1]), int(gt_image.shape[2])
 
-            # Load dynamic mask (1 for dynamic object, 0 for background)
-            # We want to evaluate metrics on the background (unmasked) pixels
-            color_path = self.frame_reader.color_paths[viewpoint.uid]
-            filename = os.path.basename(color_path)
-            mask_filename = os.path.splitext(filename)[0] + ".png"
-            mask_path = os.path.join(mask_folder, mask_filename)
-
+            frame_idx = int(self.video.timestamp[kf_idx])
             mask = None
-            if os.path.exists(mask_path):
-                # Load mask, assume 255/1 is dynamic object
-                loaded_mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-                if loaded_mask is not None:
-                    # Invert mask: True for background (pixels to keep), False for dynamic object
-                    mask = (loaded_mask == 0)
-                    mask = torch.from_numpy(mask).to(self.device)
-                    # Resize mask if config expects lower resolution
-                    if not self.config["mapping"]["full_resolution"]:
-                        mask = mask.unsqueeze(0).unsqueeze(0).float()
-                        mask = F.interpolate(mask, size=(gt_image.shape[1], gt_image.shape[2]), mode="nearest").squeeze() > 0.5
+            if 0 <= frame_idx < len(self.frame_reader.color_paths):
+                color_path = self.frame_reader.color_paths[frame_idx]
+                mask_filename = os.path.splitext(os.path.basename(color_path))[0] + ".png"
+                mask_path = os.path.join(mask_folder, mask_filename)
+
+                if os.path.exists(mask_path):
+                    loaded_mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+                    if loaded_mask is not None:
+                        masks_found += 1
+                        dyn = (loaded_mask > 0).astype(np.uint8) * 255
+
+                        if undist_maps is not None:
+                            mh, mw = dyn.shape[:2]
+                            if (mw, mh) not in undist_maps:
+                                undist_maps[(mw, mh)] = cv2.initUndistortRectifyMap(
+                                    K_orig, distortion, None, K_orig, (mw, mh), cv2.CV_32FC1
+                                )
+                            map1, map2 = undist_maps[(mw, mh)]
+                            dyn = cv2.remap(
+                                dyn, map1, map2,
+                                interpolation=cv2.INTER_NEAREST,
+                                borderMode=cv2.BORDER_CONSTANT,
+                                borderValue=0,
+                            )
+
+                        if not full_resol:
+                            dyn = cv2.resize(
+                                dyn,
+                                (self.frame_reader.W_out_with_edge, self.frame_reader.H_out_with_edge),
+                                interpolation=cv2.INTER_NEAREST,
+                            )
+                            if self.frame_reader.W_edge > 0:
+                                ew = self.frame_reader.W_edge
+                                dyn = dyn[:, ew:-ew]
+                            if self.frame_reader.H_edge > 0:
+                                eh = self.frame_reader.H_edge
+                                dyn = dyn[eh:-eh, :]
+                        else:
+                            if getattr(self.frame_reader, "W_edge_full", 0) > 0:
+                                ew = self.frame_reader.W_edge_full
+                                dyn = dyn[:, ew:-ew]
+                            if getattr(self.frame_reader, "H_edge_full", 0) > 0:
+                                eh = self.frame_reader.H_edge_full
+                                dyn = dyn[eh:-eh, :]
+
+                        if dyn.shape != (H_gt, W_gt):
+                            dyn = cv2.resize(dyn, (W_gt, H_gt), interpolation=cv2.INTER_NEAREST)
+
+                        mask = torch.from_numpy(dyn == 0).to(device=self.device, dtype=torch.bool)
 
             if mask is None:
-                # If no mask, assume all pixels are valid (static background)
-                mask = torch.ones((gt_image.shape[1], gt_image.shape[2]), dtype=torch.bool, device=self.device)
+                mask = torch.ones((H_gt, W_gt), dtype=torch.bool, device=self.device)
 
+            mask = mask & (gt_image.sum(dim=0) > 0)
             if mask.sum() == 0:
-                # The whole image is masked out, skip metric calculation
                 continue
 
-            # PSNR: purely pixel-wise, use only background pixels
-            psnr_score = psnr(rendered_img[:, mask].unsqueeze(0), gt_image[:, mask].unsqueeze(0)).item()
+            mse_val = torch.mean((rendered_img[:, mask] - gt_image[:, mask]) ** 2).clamp(min=1e-10)
+            psnr_score = (20.0 * torch.log10(1.0 / torch.sqrt(mse_val))).item()
 
-            # SSIM: sliding-window metric, must compute on full image then average over background
-            ssim_score = ssim_masked(rendered_img.unsqueeze(0), gt_image.unsqueeze(0), mask)
+            gt_eval = torch.where(mask.unsqueeze(0), gt_image, rendered_img)
+            ssim_score = ssim_masked(rendered_img.unsqueeze(0), gt_eval.unsqueeze(0), mask)
 
-            # LPIPS: use spatial=True to get per-pixel map [1, 1, H, W], then mask at averaging
-            # Input must be in [-1, 1] for lpips library
-            lpips_map = cal_lpips(rendered_img.unsqueeze(0) * 2 - 1, gt_image.unsqueeze(0) * 2 - 1)  # [1, 1, H, W]
-            # Safety: LPIPS spatial map may differ slightly in resolution from the input
-            if lpips_map.shape[2:] != (mask.shape[0], mask.shape[1]):
-                lpips_map = F.interpolate(lpips_map, size=(mask.shape[0], mask.shape[1]), mode="bilinear", align_corners=False)
+            lpips_map = cal_lpips(
+                rendered_img.unsqueeze(0) * 2.0 - 1.0,
+                gt_eval.unsqueeze(0) * 2.0 - 1.0,
+            )
+            if lpips_map.shape[2:] != (H_gt, W_gt):
+                lpips_map = F.interpolate(
+                    lpips_map, size=(H_gt, W_gt), mode="bilinear", align_corners=False
+                )
             lpips_score = lpips_map.squeeze()[mask].mean().item()
 
             psnr_array.append(psnr_score)
@@ -2102,25 +2150,21 @@ class Mapper(object):
             lpips_array.append(lpips_score)
 
             if plot_dir is not None:
-                metrics = {
-                    "psnr": psnr_score,
-                    "ssim": ssim_score,
-                    "lpips": lpips_score,
-                }
-                self.save_fig_everything(
-                    kf_idx, plot_dir, metrics=metrics, precomputed_render=render_pkg
-                )
+                metrics = {"psnr": psnr_score, "ssim": ssim_score, "lpips": lpips_score}
+                self.save_fig_everything(kf_idx, plot_dir, metrics=metrics, precomputed_render=render_pkg)
 
         mean_psnr = float(np.mean(psnr_array)) if psnr_array else 0.0
         mean_ssim = float(np.mean(ssim_array)) if ssim_array else 0.0
         mean_lpips = float(np.mean(lpips_array)) if lpips_array else 0.0
 
-        self.printer.print(f"Mapping{step_name} - Mean PSNR: {mean_psnr:.4f}, SSIM: {mean_ssim:.4f}, LPIPS: {mean_lpips:.4f}", FontColor.INFO)
+        self.printer.print(
+            f"Mapping{step_name} - Mean PSNR: {mean_psnr:.4f}, SSIM: {mean_ssim:.4f}, "
+            f"LPIPS: {mean_lpips:.4f} (masked KFs: {masks_found}/{len(psnr_array)})",
+            FontColor.INFO,
+        )
 
-        # Save to csv
         csv_name = f"mapping_metrics_{suffix}.csv" if suffix else "mapping_metrics.csv"
-        metrics_csv = os.path.join(self.save_dir, csv_name)
-        with open(metrics_csv, "w", newline="") as f:
+        with open(os.path.join(self.save_dir, csv_name), "w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["PSNR", "SSIM", "LPIPS"])
             writer.writerow([mean_psnr, mean_ssim, mean_lpips])
@@ -2128,4 +2172,5 @@ class Mapper(object):
         if plot_dir is not None and os.path.isdir(plot_dir) and any(
             fn.endswith(".png") for fn in os.listdir(plot_dir)
         ):
+            from src.utils.plot_utils import create_gif_from_directory
             create_gif_from_directory(plot_dir, plot_dir + "/output.gif", duration=300, online=True)
