@@ -58,7 +58,7 @@ class Mapper(object):
     ):
         # setup seed
         setup_seed(slam.cfg["setup_seed"])
-        torch.autograd.set_detect_anomaly(True)
+        torch.autograd.set_detect_anomaly(False)
 
         self.config = slam.cfg
         self.printer: Printer = slam.printer
